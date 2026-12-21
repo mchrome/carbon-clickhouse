@@ -86,12 +86,14 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 		}
 
 		chunkSize := bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
-		if skipping && chunkSize > 0 {
+		if skipping {
+			if chunkSize == 0 {
+				buffer.Used = 0
+				continue
+			}
 			idx := bytes.IndexByte(buffer.Body[:buffer.Used], '\n')
-			// skip the oversized line including \n, keep remainder
-			copy(buffer.Body[:], buffer.Body[idx+1:buffer.Used])
+			buffer.Used = copy(buffer.Body[:], buffer.Body[idx+1:buffer.Used])
 			chunkSize = bytes.LastIndexByte(buffer.Body[:buffer.Used], '\n') + 1
-			buffer.Used = buffer.Used - idx - 1
 			skipping = false
 		} else if chunkSize == 0 && buffer.Used == len(buffer.Body) {
 			// drain from connection until newline, keeping data after it
