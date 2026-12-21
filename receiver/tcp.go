@@ -67,7 +67,7 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 
 	var n int
 	var err error
-	var metrics_dropped uint64 = 0
+	var metricsDropped uint64 = 0
 	var skipping bool = false
 
 	for {
@@ -98,7 +98,7 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 			skipping = true
 			buffer.Used = 0
 			atomic.AddUint64(&rcv.stat.tooLongDropped, 1)
-			metrics_dropped += 1
+			metricsDropped += 1
 			continue
 		}
 
@@ -116,9 +116,9 @@ func (rcv *TCP) HandleConnection(conn net.Conn) {
 		}
 	}
 
-	if metrics_dropped != 0 {
+	if metricsDropped != 0 {
 		logger.Warn("dropped metrics from connection because they exceed buffer size",
-			zap.Int("buffer_size", len(buffer.Body)), zap.Uint64("metrics_dropped", metrics_dropped))
+			zap.Int("buffer_size", len(buffer.Body)), zap.Uint64("metrics_dropped", metricsDropped))
 	}
 
 }
