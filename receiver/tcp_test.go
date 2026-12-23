@@ -3,12 +3,11 @@ package receiver
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,87 +16,59 @@ import (
 	"github.com/lomik/carbon-clickhouse/helper/tags"
 	"github.com/lomik/carbon-clickhouse/helper/tests"
 	"github.com/msaf1980/go-stringutils"
+	"go.uber.org/zap"
 )
 
-func TestTCPLongLine(t *testing.T) {
-	writeChan := make(chan *RowBinary.WriteBuffer)
-	address, err := tests.GetFreeTCPPort("")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tcp, err := New(
-		"tcp://"+address,
-		tags.DisabledTagConfig(),
-		ParseThreads(2),
-		WriteChan(writeChan),
-		DropFuture(uint32(0)),
-		DropPast(uint32(0)),
-		DropLongerThan(0),
-		ReadTimeout(uint32(0)),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	wg.Add(1)
-	var collected int64
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case b := <-writeChan:
-				atomic.AddInt64(&collected, 1)
-				b.Release()
-			case <-ctx.Done():
-				return
-			}
+func runPipe(t *testing.T, writes []string) ([]string, uint64) {
+	rcv := &TCP{parseChan: make(chan *Buffer, 100)}
+	rcv.Init(zap.NewNop(), tags.DisabledTagConfig())
+	rcv.Start()
+	defer rcv.Stop()
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	go func() { rcv.HandleConnection(server); close(done) }()
+	for _, w := range writes {
+		if _, err := client.Write([]byte(w)); err != nil {
+			t.Fatal(err)
 		}
-	}()
-
-	conn, err := net.DialTimeout("tcp", address, time.Second)
-	if err != nil {
-		tcp.Stop()
-		cancel()
-		t.Fatal(err)
 	}
-	defer conn.Close()
+	client.Close()
+	<-done
+	close(rcv.parseChan)
+	var got []string
+	for b := range rcv.parseChan {
+		got = append(got, string(b.Body[:b.Used]))
+	}
+	return got, rcv.stat.tooLongDropped
+}
 
+func TestReproPartialTail(t *testing.T) {
 	bufSize := len(GetBuffer().Body)
-	var longLine bytes.Buffer
-	longLine.Grow(bufSize*2 + 128)
-	longLine.WriteString(strings.Repeat("a", bufSize*2))
-	longLine.WriteString("\n")
-	longLine.WriteString("test.metric.longline1 42.0 ")
-	longLine.WriteString(fmt.Sprint(time.Now().Unix()))
-	longLine.WriteString("\n")
 
-	if _, err = conn.Write(longLine.Bytes()); err != nil {
-		tcp.Stop()
-		cancel()
-		t.Fatal(err)
+	testCases := []struct {
+		input           []string
+		expected        []string
+		expectedDropped uint64
+	}{
+		{
+			input:           []string{strings.Repeat("a", bufSize), "aaaa\nfoo 1 2\nbar", ".baz 1 2\n"},
+			expected:        []string{"foo 1 2\n", "bar.baz 1 2\n"},
+			expectedDropped: 1,
+		},
+		{
+			input:           []string{"valid.metric", " 10 20\n", strings.Repeat("a", bufSize), "aaaa 22 33\nfoo 1 2\nbar", ".baz 1 2\n", strings.Repeat("b", bufSize+200), "\nvalid.metric 20 30\nleftoversssssssssssssss"},
+			expected:        []string{"valid.metric 10 20\n", "foo 1 2\n", "bar.baz 1 2\n", "valid.metric 20 30\n"},
+			expectedDropped: 2,
+		},
 	}
-
-	time.Sleep(500 * time.Millisecond)
-
-	if err = conn.Close(); err != nil {
-		tcp.Stop()
-		cancel()
-		t.Fatal(err)
-	}
-
-	time.Sleep(500 * time.Millisecond)
-
-	cancel()
-	tcp.Stop()
-	wg.Wait()
-
-	// The oversized line (bufSize*2 'a's up to the first \n) is dropped,
-	// but the data after \n (test.metric.longline1) is preserved
-	if collected != 1 {
-		t.Errorf("expected 1 input from writeChan (oversized line dropped, remainder preserved), got %d", collected)
+	for i, tc := range testCases {
+		got, dropped := runPipe(t, tc.input)
+		if slices.Compare(got, tc.expected) != 0 {
+			t.Errorf("testcase %d, got=%q, expected=%q", i, got, tc.expected)
+		}
+		if dropped != tc.expectedDropped {
+			t.Errorf("testcase %d, dropped=%d, expectedDropped=%d", i, dropped, tc.expectedDropped)
+		}
 	}
 }
 
